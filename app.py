@@ -103,7 +103,9 @@ if not FILES:
     st.error("No feature files found in data/features/")
     st.stop()
 
-ZWIN, ZCLIP, H = 60, 2.0, 21
+# 40d z-window validated ~= 60d (combined Sharpe +0.83 vs +0.87, same 80% win)
+# but arms ~3 weeks sooner on the live feed.
+ZWIN, ZCLIP, H = 40, 2.0, 21
 ZFIRE, ZHIGH = 1.5, 2.0          # fire ticket at |z|>1.5; flag |z|>2 as high-conviction
 HAR = ["rv_5", "rv_21", "rv_63", "atm_iv"]
 QLEVELS = [0.1, 0.5, 0.9]        # quantile-regression confidence band
@@ -211,6 +213,30 @@ def gate_pwin(gate, z, is_skew, r):
                    r["vrp_now"], r["rv_21"], r["put_call_ratio"]]])
     return float(clf.predict_proba(sc.transform(x))[0, 1])
 
+@st.cache_data(ttl=1800)
+def live_forecast(ticker):
+    """This ticker's HAR-IV weights (fit on history) applied to the NEWEST live row.
+
+    Reads data/live/, written one row per trading day by the cloud scraper
+    (github: argus-live-data). Returns None if there is no usable live row.
+    """
+    path = Path("data/live") / f"{ticker.lower()}_features.parquet"
+    if not path.exists():
+        return None
+    d = pd.read_parquet(path).sort_values("date").reset_index(drop=True)
+    if d.empty:
+        return None
+    _, Wt, lo, hi, _ = load(FILES[ticker])          # weights from this ticker's history
+    r = d.iloc[-1]
+    if not all(np.isfinite(float(r[k])) for k in HAR):
+        return None
+    fc = float(sum(Wt[k] * float(r[k]) for k in HAR) + Wt["intercept"])
+    reg = "calm" if fc < lo else ("normal" if fc < hi else "stressed")
+    return {"date": pd.Timestamp(r["date"]).date(), "n": int(len(d)),
+            "atm_iv": float(r["atm_iv"]), "rv_21": float(r["rv_21"]),
+            "forecast": fc, "edge": fc - float(r["atm_iv"]), "regime": reg,
+            "spot": float(r["c"])}
+
 # brand / logo bar
 st.markdown(
     "<div class='brandbar'><div class='brand'>"
@@ -251,7 +277,7 @@ S = row["c"]
 
 # status bar + header
 st.markdown(
-    f"<span>by Kevin Trivedi &amp; Vivan Jhaveri</span></div>",
+    "<span>by Kevin Trivedi &amp; Vivan Jhaveri</span></div>",
     unsafe_allow_html=True)
 st.markdown(
     f"<div class='bighead'><span class='sym'>{ticker}</span> "
@@ -281,8 +307,9 @@ st.markdown(f"""
 """, unsafe_allow_html=True)
 st.markdown("<div style='height:.8rem'></div>", unsafe_allow_html=True)
 
-tab_decide, tab_forecast, tab_record, tab_lab, tab_history, tab_about = st.tabs(
-    ["VOL_LAB", "FORECAST", "TRACK_RECORD", "MODEL_LAB", "HISTORY", "ABOUT"])
+(tab_decide, tab_forecast, tab_record, tab_lab, tab_history, tab_about,
+ tab_live) = st.tabs(
+    ["VOL_LAB", "FORECAST", "TRACK_RECORD", "MODEL_LAB", "HISTORY", "ABOUT", "LIVE"])
 
 def zbar_html(label, z):
     pct = min(abs(z) / ZCLIP, 1.0) * 100
@@ -626,3 +653,151 @@ with tab_about:
             "Built by Kevin Trivedi and Vivan Jhaveri.<br>"
             "Thanks to our mentor Mr. Ashutosh, The Innovation Story, and "
             "Mr. Henry Cippola.</div>", unsafe_allow_html=True)
+
+with tab_live:
+    st.markdown(
+        "<div class='footline'>LIVE FORECAST &mdash; the trained HAR-RV-IV model "
+        "applied to the daily cloud-scraped volatility surface. A GitHub Action "
+        "scrapes one row per ticker every trading day (hands-off, no PC needed) "
+        "and this reads the newest one.</div>", unsafe_allow_html=True)
+    lf = live_forecast(ticker)
+    if lf is None:
+        st.info("No live data for this symbol yet &mdash; the scraper writes to "
+                "data/live/ each trading day.")
+    else:
+        edge_cls = "v-green" if lf["edge"] < 0 else "v-amber"
+        st.markdown(f"""
+        <div class='statgrid' style='grid-template-columns:repeat(4,1fr)'>
+         <div class='statcard'><div class='lbl'>As of (live)</div>
+           <div class='val v-white'>{lf['date']}</div></div>
+         <div class='statcard'><div class='lbl'>Market ATM IV</div>
+           <div class='val v-cyan'>{lf['atm_iv']:.1%}</div></div>
+         <div class='statcard'><div class='lbl'>HAR-IV forecast (next 21d RV)</div>
+           <div class='val v-amber'>{lf['forecast']:.1%}</div></div>
+         <div class='statcard'><div class='lbl'>Edge (forecast &minus; IV)</div>
+           <div class='val {edge_cls}'>{lf['edge']*100:+.1f} pts</div></div>
+        </div>""", unsafe_allow_html=True)
+        st.caption(
+            f"Forecast regime bucket: {lf['regime'].upper()}. A negative edge "
+            "means the model expects LESS realized vol than the option market is "
+            "pricing — options look rich (the variance risk premium). "
+            f"{lf['n']} live day(s) collected for {ticker} so far.")
+
+    # --- LIVE VOL VIEW: actionable today, from the HAR-IV forecast vs market IV ---
+    if lf is not None:
+        st.markdown("<div class='footline'>LIVE VOL VIEW &mdash; actionable now "
+                    "(directional, from the forecast)</div>", unsafe_allow_html=True)
+        e = lf["edge"] * 100          # forecast minus IV, in vol points
+        S = lf["spot"]
+        TH = 1.5                      # vol-point deadband for calling a lean
+        if e <= -TH:
+            head, chip = "SELL VOL", "c-red"
+            note = "short 1-month ATM straddle — options look rich vs forecast"
+            legs = (leg_html("SELL", "1-month call", f"~{S:.0f}")
+                    + leg_html("SELL", "1-month put", f"~{S:.0f}"))
+        elif e >= TH:
+            head, chip = "BUY VOL", "c-green"
+            note = "long 1-month ATM straddle — options look cheap vs forecast"
+            legs = (leg_html("BUY", "1-month call", f"~{S:.0f}")
+                    + leg_html("BUY", "1-month put", f"~{S:.0f}"))
+        else:
+            head, chip, legs = "NEUTRAL", "c-amber", ""
+            note = "forecast ≈ market IV — no vol edge today"
+        st.markdown(
+            f"<div class='ticket'><div class='thead'>"
+            f"<span><span class='chip {chip}'>{head}</span> <b>{note}</b></span>"
+            f"<span class='size'>edge {e:+.1f} pts</span></div>{legs}"
+            f"<div class='zrow'><span>basis</span><span>HAR-IV forecast "
+            f"{lf['forecast']:.1%} vs market IV {lf['atm_iv']:.1%}</span></div></div>",
+            unsafe_allow_html=True)
+        st.caption(
+            "Directional vol view from the LIVE HAR-IV forecast vs the market's "
+            "implied vol — buy vol when the model expects MORE realized than the "
+            "market prices, sell vol when it expects less. INFORMATIONAL: our tests "
+            "show the variance premium is not reliably timeable, so treat this as a "
+            "lean, not a validated edge. The validated term/skew reversion tickets "
+            "arm below once 40 live days accumulate.")
+
+    # --- live trade tickets: the VOL_LAB reversion engine, run on the live feed ---
+    st.markdown("<div class='footline'>TRADE SIGNAL &mdash; what to buy / sell "
+                "(live feed)</div>", unsafe_allow_html=True)
+    lpath = Path("data/live") / f"{ticker.lower()}_features.parquet"
+    lz = None
+    if lpath.exists():
+        ld = pd.read_parquet(lpath).sort_values("date").reset_index(drop=True)
+        for col, zc in [("iv_term_slope", "z_term"), ("iv_skew", "z_skew")]:
+            rr = ld[col].rolling(ZWIN)
+            ld[zc] = (ld[col] - rr.mean()) / rr.std()
+        lz = ld.iloc[-1]
+    fired = False
+    if lz is not None:
+        s_live = float(lz["c"])
+        smult = 0.5 if (lf and lf["regime"] == "stressed") else 1.0
+        for src, kind, lab, is_skew in [("z_term", "TERM", "calendar spread", False),
+                                        ("z_skew", "SKEW", "risk reversal", True)]:
+            z = lz[src]
+            if not (np.isfinite(z) and abs(z) > ZFIRE):
+                continue
+            fired = True
+            size = round(abs(np.clip(z, -ZCLIP, ZCLIP)) * smult, 2)
+            if not is_skew:
+                legs = (leg_html("SELL", "1-month call", f"~{s_live:.0f}", "panic-priced")
+                        + leg_html("BUY", "4-month call", f"~{s_live:.0f}")) if z < 0 else \
+                       (leg_html("BUY", "1-month call", f"~{s_live:.0f}")
+                        + leg_html("SELL", "4-month call", f"~{s_live:.0f}"))
+            else:
+                legs = (leg_html("SELL", "1-month put", f"~{s_live*0.9:.0f}", "overpriced fear")
+                        + leg_html("BUY", "1-month call", f"~{s_live*1.1:.0f}")) if z > 0 else \
+                       (leg_html("BUY", "1-month put", f"~{s_live*0.9:.0f}", "cheap protection")
+                        + leg_html("SELL", "1-month call", f"~{s_live*1.1:.0f}"))
+            gate_h = ""
+            if GATE is not None:
+                p = gate_pwin(GATE, z, is_skew, lz)
+                gcls = "c-green" if p > 0.6 else ("c-amber" if p >= 0.5 else "c-red")
+                gate_h = (f"<div class='zrow'><span>ML gate &middot; model #2</span>"
+                          f"<span class='chip {gcls}'>P(win) {p:.0%} &middot; "
+                          f"{'TAKE' if p > 0.6 else 'SKIP'}</span></div>")
+            conv = ("<span class='chip c-green' style='margin-left:.4rem'>"
+                    "HIGH CONVICTION</span>" if abs(z) > ZHIGH else "")
+            st.markdown(
+                f"<div class='ticket'><div class='thead'>"
+                f"<span><span class='chip c-amber'>{kind}</span> <b>{lab}</b>{conv}</span>"
+                f"<span class='size'>size {size}x</span></div>"
+                f"{legs}{zbar_html(src, z)}{gate_h}</div>", unsafe_allow_html=True)
+    if not fired:
+        have = lf["n"] if lf else 0
+        remaining = max(ZWIN - have, 0)
+        arm = (pd.Timestamp.today() + pd.tseries.offsets.BDay(remaining)).date()
+        st.markdown(
+            "<div class='statgrid' style='grid-template-columns:repeat(3,1fr)'>"
+            "<div class='statcard'><div class='lbl'>Reversion signal (term/skew)</div>"
+            "<div class='val v-amber'>ARMING</div></div>"
+            f"<div class='statcard'><div class='lbl'>Live days collected</div>"
+            f"<div class='val v-white'>{have} / {ZWIN}</div></div>"
+            f"<div class='statcard'><div class='lbl'>Est. first live ticket</div>"
+            f"<div class='val v-cyan'>{arm}</div></div>"
+            "</div>", unsafe_allow_html=True)
+        st.caption(
+            "Same BUY / SELL engine as the VOL_LAB tab, run on the live feed. It "
+            "needs a 40-trading-day trailing window for the z-score, so live tickets "
+            "arm once the feed fills; until then, VOL_LAB shows the tickets on the "
+            "research dataset. The forecast-vs-IV edge is context, not a signal (the "
+            "variance risk premium is not reliably timeable).")
+
+    board = []
+    for tk in sorted(FILES):
+        x = live_forecast(tk)
+        if x:
+            board.append({"symbol": tk, "as of": x["date"],
+                          "ATM IV": f"{x['atm_iv']:.1%}",
+                          "forecast 21d": f"{x['forecast']:.1%}",
+                          "edge (pts)": f"{x['edge']*100:+.1f}",
+                          "regime": x["regime"], "live days": x["n"]})
+    if board:
+        st.markdown("<div class='footline'>ALL SYMBOLS &mdash; live board</div>",
+                    unsafe_allow_html=True)
+        st.dataframe(pd.DataFrame(board), hide_index=True, use_container_width=True)
+    st.caption(
+        "Honest scope: only the volatility FORECAST is live today. The term/skew "
+        "reversion TRADE signal needs a 40-trading-day trailing window "
+        "(~3 months of scraping) before it can produce live z-scores.")

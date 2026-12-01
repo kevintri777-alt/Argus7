@@ -1,0 +1,62 @@
+name: daily-scrape
+
+# Runs the Yahoo snapshot scraper in the cloud and commits the updated
+# data/live/*.parquet back to this repo. Your PC never has to be on.
+#
+# NOTE: Yahoo occasionally throttles GitHub's cloud IP ranges. The scrape step
+# retries 3x; if a day still fails, the next run picks up where it left off
+# (the feature builder is idempotent). If cloud runs prove flaky, switch to the
+# local Windows Task Scheduler path instead.
+
+on:
+  schedule:
+    # Run DURING US market hours so quotes are live (overnight, Yahoo zeroes
+    # bid/ask/lastPrice -> NaN IV). Multiple attempts + the idempotent guard mean
+    # the first run that gets a clean chain commits, the rest skip. Cron is UTC;
+    # GitHub may delay a fire by 5-30 min, hence several shots across the session.
+    - cron: "0 18 * * 1-5"     # ~2pm ET (EDT) / 1pm ET (EST) - mid-session
+    - cron: "45 19 * * 1-5"    # ~3:45pm ET (EDT) - just before the close
+    - cron: "15 20 * * 1-5"    # ~4:15pm ET (EDT close) / 3:15pm ET (EST) - backup
+  workflow_dispatch: {}          # adds a manual "Run workflow" button
+
+permissions:
+  contents: write                # let the job push the updated parquet back
+
+concurrency:
+  group: daily-scrape            # never run two scrapes at once
+  cancel-in-progress: false
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install --quiet -r requirements.txt
+
+      - name: Scrape today's snapshot (retry on Yahoo throttle)
+        run: |
+          for attempt in 1 2 3; do
+            echo "attempt $attempt"
+            if python scripts/scrape_daily.py; then
+              echo "scrape ok"; break
+            fi
+            echo "attempt $attempt failed; waiting 60s"; sleep 60
+          done
+
+      - name: Commit updated live data
+        run: |
+          git config user.name  "argus-bot"
+          git config user.email "argus-bot@users.noreply.github.com"
+          git add data/live
+          if git diff --cached --quiet; then
+            echo "no new data to commit"
+          else
+            git commit -m "data: daily scrape $(date -u +%Y-%m-%d)"
+            git push
+          fi
