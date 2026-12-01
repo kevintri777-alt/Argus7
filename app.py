@@ -116,12 +116,27 @@ GATE_FEATS = ["abs_z", "is_skew", "iv_rank_252", "atm_iv", "vrp_now",
 
 @st.cache_data
 def load(path):
+    def with_z(d):
+        d = d.sort_values("date").reset_index(drop=True)
+        for col, zc in [("iv_term_slope", "z_term"), ("iv_skew", "z_skew")]:
+            r = d[col].rolling(ZWIN)
+            d[zc] = (d[col] - r.mean()) / r.std()
+        return d
     full = pd.read_parquet(path)
     full["iv_rank_252"] = full["iv_rank_252"].fillna(0.5)
-    full = full.sort_values("date").reset_index(drop=True)
-    for col, zc in [("iv_term_slope", "z_term"), ("iv_skew", "z_skew")]:
-        r = full[col].rolling(ZWIN)
-        full[zc] = (full[col] - r.mean()) / r.std()
+    full = with_z(full)
+    # Append the live 2026+ feed so the AS-OF date picker reaches today. z-scores
+    # are computed PER ERA (never spanning the 2023->2026 gap), so early live
+    # dates lacking a full 40-day window get NaN z (shown as NO TRADE) rather than
+    # a stale cross-gap signal -- only recent live dates fire tickets.
+    live_path = Path("data/live") / f"{Path(path).stem.split('_')[0]}_features.parquet"
+    if live_path.exists():
+        live = pd.read_parquet(live_path)
+        live["iv_rank_252"] = live["iv_rank_252"].fillna(0.5)
+        live = with_z(live)
+        live = live[~live["date"].isin(full["date"])]
+        full = pd.concat([full, live], ignore_index=True)
+        full = full.sort_values("date").reset_index(drop=True)
     df = full[full.has_label].copy()
     lo, hi = df["rv_21"].quantile([1/3, 2/3]).tolist()
     Xh, yh = df[HAR].values, df["fwd_rv_21"].values
